@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-08-14
+- **Updated:** 2026-08-14 (Amendment 1 - post-review; see below)
 - **Deciders:** delandtj
 - **Upstream issues:** [aembke/redis-protocol.rs#44](https://github.com/aembke/redis-protocol.rs/issues/44), [#41](https://github.com/aembke/redis-protocol.rs/issues/41), [#38](https://github.com/aembke/redis-protocol.rs/issues/38), [#27](https://github.com/aembke/redis-protocol.rs/issues/27)
 
@@ -115,3 +116,174 @@ Modernize in three phases, batching all breaking changes into a single **7.0.0**
 - `core::num::checked_ilog10` (stable since 1.67): <https://doc.rust-lang.org/core/primitive.u64.html#method.checked_ilog10>
 - nom 8.0 migration: <https://github.com/rust-bakery/nom/blob/main/CHANGELOG.md>
 - Rust 2024 edition guide: <https://doc.rust-lang.org/edition-guide/rust-2024/>
+
+---
+
+## Amendment 1 - 2026-08-14 (post-review)
+
+Everything above is preserved as originally authored. This amendment records what a
+review of the plan against the tree found, verified on 2026-08-14 with rustc 1.97.1.
+The phase structure and the single-major-release call survive review unchanged; the
+items below revise severity, ordering, and scope.
+
+Independently re-verified as accurate before amending: #41 reproduces exactly as
+described (`cargo check --no-default-features` -> `E0432` at `src/lib.rs:66`); the
+`cookie-factory = "=0.3.2"` pin, the four commented-out `[[bench]]` blocks, edition
+2021 with no `rust-version`, the eleven crate-level `clippy::allow`s, and the dual
+`std`/`libm` copies of `digits_in_*` are all present as stated; and
+`grep -rn non_exhaustive src/` returns nothing, confirming that #44 is semver-breaking.
+
+### A-1. Phase 0 item 1 is a correctness fix, not hygiene
+
+The ADR files the `checked_ilog10` rewrite under dedup and `no_std` cleanup. It is
+also the fix for a live wire-format corruption bug reachable from the public codec API.
+
+`(d as f64).log10()` rounds `d` to the nearest f64 *before* taking the logarithm, so
+values just below a decade boundary round up across it. A sweep of `10^n +/- delta`
+for n in 0..19 produces 16 mismatches against `checked_ilog10`, all at 15 or more
+digits:
+
+| input | `digits_in_usize` / `digits_in_i64` | correct |
+|-------|------------------------------------|---------|
+| 999_999_999_999_998 | 16 | 15 |
+| 999_999_999_999_999 | 16 | 15 |
+| 9_999_999_999_999_998 | 17 | 16 |
+| 9_999_999_999_999_999 | 17 | 16 |
+| 99_999_999_999_999_998 | 18 | 17 |
+| 99_999_999_999_999_999 | 18 | 17 |
+| 999_999_999_999_999_998 | 19 | 18 |
+| 999_999_999_999_999_999 | 19 | 18 |
+
+`i64::MAX` and `usize::MAX` happen to come out right, which is why spot checks miss it.
+
+The over-count propagates `integer_encode_len` (`src/resp2/utils.rs:29`,
+`src/resp3/utils.rs:84`) -> `Frame::encode_len` -> `extend_encode`
+(`src/resp2/encode.rs:253`), which calls `utils::zero_extend(buf, amt)` with the
+inflated length and then writes the correct, shorter bytes. The excess zero byte stays
+in the buffer:
+
+```rust
+use redis_protocol::resp2::{encode::extend_encode, types::BytesFrame};
+use bytes::BytesMut;
+
+let mut buf = BytesMut::new();
+let n = extend_encode(&mut buf, &BytesFrame::Integer(999_999_999_999_999), true).unwrap();
+assert_eq!(n, buf.len()); // fails: 22 != 23
+```
+
+```
+buf = "$15\r\n999999999999999\r\n\0"
+                                 ^^ stray NUL, past the frame
+```
+
+The `tokio_util::codec::Encoder` impl at `src/codec.rs:211` calls `extend_encode` and
+discards the returned length, handing `dst` to the transport as-is. The NUL therefore
+goes out on the socket and desynchronizes the connection for every subsequent frame.
+The `libm` variant computes the same expression and has the same defect, so `no_std`
+users are equally affected.
+
+Reachable with any integer of 15+ digits near a decade boundary: nanosecond timestamps,
+`INCRBY` counters, snowflake-style IDs. `blobstring_encode_len` is affected in principle
+but needs a ~1 PB payload, so the integer path is the one that matters.
+
+**Revision:** this becomes its own numbered item with its own regression test and its
+own release, ahead of the CI and dependency work. It is not a sub-bullet of a cleanup.
+
+### A-2. The crate already contains an exact digit counter
+
+`src/int2dec.rs::u64_to_digits` returns `(Digits64, padding)`, is exact for the full
+`u64` range, and is well covered by unit tests. The encoder uses it - which is precisely
+why the encoder wrote 15 correct digits while `encode_len` claimed 16.
+
+So the root defect is not "floating point in a `no_std` crate". It is **two disagreeing
+implementations of the same quantity**, only one of which is correct. The ADR proposes
+adding a third. `checked_ilog10` is still the right choice for a pure count with no
+buffer, but the ADR should say why it is preferred over reusing `int2dec`, and the fix
+is incomplete without an invariant that stops the two from drifting again:
+
+> for every frame variant and every `int_as_bulkstring` setting,
+> `frame.encode_len(b) == encode(&mut buf, &frame, b).unwrap()`
+
+### A-3. The risk ranking is inverted
+
+The ADR calls the nom 8 port "the largest single work item". The tree disagrees: four
+files import nom (`src/error.rs`, `src/types.rs`, `src/resp2/decode.rs`,
+`src/resp3/decode.rs`), twelve references total, all behind the internal module
+boundaries the ADR already identifies as the isolation seam.
+
+The largest item is Phase 2. `NullArray` plus `#[non_exhaustive]` touches four enums
+across two modules, every match arm over them, and the RESP2 <-> RESP3 conversions at
+`src/resp2/types.rs:335` and `:687` - and then every downstream `match`, `fred`
+included. Effort estimates and review attention should be re-pointed accordingly.
+
+### A-4. Phase 0 items 4 and 6 pull against each other
+
+Item 4 wants an MSRV low enough that 6.0.1 stays independently offerable upstream;
+`checked_ilog10` puts that floor at 1.67. Item 6 bumps `hashbrown` 0.14 -> 0.17 and
+`indexmap` 2.2 -> 2.14, which raise the floor by an amount the ADR does not state.
+Both cannot be optimized at once. Decide which wins: if the low floor matters for
+upstream, the dependency bumps move to Phase 1 and 6.0.1 ships with the current lockfile.
+
+### A-5. The fuzz targets are unaddressed
+
+`fuzz/fuzz_targets/` contains four targets (`resp2_bytes`, `resp2_owned`,
+`resp3_bytes`, `resp3_owned`) and is `exclude`d from the published package. The ADR
+never mentions them, yet both remaining phases invalidate them: the nom 8 port rewrites
+the code under test, and `NullArray` adds a variant the generators do not produce.
+
+The A-2 invariant belongs here as a fifth target. An `encode_len == encoded length`
+property test would have caught A-1 at any point in the last several releases.
+
+### A-6. Smaller corrections
+
+- **`libm` no-op alias needs mechanical detail.** `libm` is currently an *implicit*
+  feature created by `optional = true`. Making it a no-op means dropping the dependency
+  *and* adding `libm = []` under `[features]`; otherwise the feature name disappears
+  and dependents that name it break - the exact breakage the item exists to prevent.
+- **#38 has no recorded pin rationale.** The `=0.3.2` pin arrives wholesale in the
+  5.0.0 commit (`a539798`), so blame yields nothing. Unpinning blind risks
+  reintroducing whatever motivated it. Note also that `src/lib.rs:22` carries
+  `#[macro_use] extern crate cookie_factory`, which Phase 1 item 1 removes - #38 and
+  the edition work touch the same code and should be sequenced deliberately, not
+  in parallel.
+- **Phase 0 item 5 cannot run `rustfmt --check` on stable as written.** `rustfmt.toml`
+  sets a large set of nightly-only options (`struct_field_align_threshold = 50`,
+  `spaces_around_ranges = true`, `imports_granularity`, `wrap_comments`,
+  `normalize_comments`, `format_code_in_doc_comments`, and others). Stable rustfmt
+  1.9.0 does not error on these - it emits `Warning: can't set ...` and formats
+  without them. Running `cargo fmt` on stable against the current tree rewrites 16
+  files (roughly 900 lines) purely by dropping field alignment and range spacing.
+  A stable `rustfmt --check` CI job would therefore fail on a clean checkout, and a
+  stable `cargo fmt` would silently normalize the codebase away from its intended
+  style. Demonstrated accidentally while preparing this amendment. Resolve it before
+  the CI migration: either pin the fmt job to nightly (which the ADR already notes
+  the docs build requires), or reduce `rustfmt.toml` to the stable subset and reformat
+  the tree once as a deliberate, isolated commit.
+- **Phase 0 is not purely non-breaking.** Re-adding `digits_in_*` under
+  `--no-default-features`, where they currently do not exist at all, is a public
+  surface addition. Benign, but it should be a decision in the record rather than a
+  side effect.
+
+### Revised phase order
+
+Phases 1 and 2 are unchanged in content; Phase 0 splits.
+
+| Phase | Release | Contents |
+|-------|---------|----------|
+| **0a** | 6.0.1 | A-1 digit-count correctness fix + regression test + A-2 invariant test. Nothing else. Ships immediately; offerable upstream on its own. |
+| **0b** | 6.0.2 | Original Phase 0 items 2-6: #38 unpin, #27 benches, MSRV declaration, GitHub Actions matrix, dependency bumps. Resolves A-4 before landing. |
+| **1** | 7.0.0 | Unchanged. Re-scoped as medium effort, not the largest item (A-3). |
+| **2** | 7.0.0 | Unchanged in content. Re-scoped as the largest item (A-3). Includes fuzz target updates (A-5). |
+
+Splitting 0a out means the corruption fix is not gated behind a CI migration, and
+`fred` can take it without waiting on the 7.0.0 coordination the ADR already
+anticipates.
+
+### What this amendment does not change
+
+The three-phase structure, batching all breaking changes into exactly one major
+release, the choice of criterion over divan, the `#[non_exhaustive]` decision, and
+every entry in Alternatives Considered all stand as written. In particular, the
+rejected alternative "fix #41 by `#[cfg]`-gating the re-export only" is now more
+clearly correct than the original ADR could argue: gating the export would have left
+the arithmetic bug in A-1 in place on every platform.
