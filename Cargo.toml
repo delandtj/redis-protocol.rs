@@ -30,7 +30,6 @@ crc16 = { version = "0.4" }
 indexmap = { version = "2.2", optional = true }
 log = "0.4"
 nom = { version = "7.1", default-features = false }
-libm = { version = "0.2", optional = true }
 hashbrown = { version = "0.14", optional = true }
 tokio-util = { version = "0.7", features = ["codec"], optional = true }
 
@@ -50,6 +49,10 @@ index-map = ["indexmap"]
 bytes = ["dep:bytes", "bytes-utils"]
 decode-logs = []
 alloc = ["nom/alloc"]
+# Deprecated no-op. `digits_in_usize` / `digits_in_i64` are now implemented on
+# `core::num::checked_ilog10`, which needs neither `std` nor `libm`. Retained so that
+# dependents naming this feature keep resolving; scheduled for removal in 7.0.0.
+libm = []
 std = ["cookie-factory/default", "nom/default"]
 codec = ["tokio-util", "bytes"]
 convert = []

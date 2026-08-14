@@ -18,3 +18,6 @@ extern crate pretty_env_logger;
 
 #[cfg(feature = "codec")]
 mod codec;
+
+#[cfg(feature = "bytes")]
+mod encode_len;

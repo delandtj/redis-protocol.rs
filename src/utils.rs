@@ -7,45 +7,16 @@ use crate::types::REDIS_CLUSTER_SLOTS;
 use bytes::BytesMut;
 
 /// Returns the number of bytes necessary to encode a string representation of `d`.
-#[cfg(feature = "std")]
 pub fn digits_in_usize(d: usize) -> usize {
-  if d == 0 {
-    return 1;
-  }
-
-  ((d as f64).log10()).floor() as usize + 1
+  // `checked_ilog10` returns `None` only for 0, which still needs one byte.
+  d.checked_ilog10().unwrap_or(0) as usize + 1
 }
 
 /// Returns the number of bytes necessary to encode a string representation of `d`.
-#[cfg(feature = "libm")]
-pub fn digits_in_usize(d: usize) -> usize {
-  if d == 0 {
-    return 1;
-  }
-
-  libm::floor(libm::log10(d as f64)) as usize + 1
-}
-
-/// Returns the number of bytes necessary to encode a string representation of `d`.
-#[cfg(feature = "std")]
 pub fn digits_in_i64(d: i64) -> usize {
-  if d == 0 {
-    return 1;
-  }
   let prefix = if d.is_negative() { 1 } else { 0 };
 
-  prefix + ((d.unsigned_abs() as f64).log10()).floor() as usize + 1
-}
-
-/// Returns the number of bytes necessary to encode a string representation of `d`.
-#[cfg(feature = "libm")]
-pub fn digits_in_i64(d: i64) -> usize {
-  if d == 0 {
-    return 1;
-  }
-  let prefix = if d.is_negative() { 1 } else { 0 };
-
-  prefix + libm::floor(libm::log10(d.unsigned_abs() as f64)) as usize + 1
+  prefix + d.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1
 }
 
 pub fn isize_to_usize<T>(val: isize) -> Result<usize, RedisParseError<T>> {
@@ -151,6 +122,89 @@ pub(crate) fn bytes_to_bool(b: &[u8]) -> Option<bool> {
 mod tests {
   use super::*;
   use alloc::vec::Vec;
+
+  // Ground truth for digit counting: the length of the value's own decimal rendering.
+  // The pre-6.0.1 implementation derived this from `(d as f64).log10()`, which rounds `d`
+  // to the nearest f64 before taking the logarithm and so over-counts by one for inputs
+  // just below a decade boundary at 15 or more digits.
+  #[test]
+  fn digits_in_usize_matches_rendered_length() {
+    for exp in 0 .. 20u32 {
+      let base = match 10usize.checked_pow(exp) {
+        Some(b) => b,
+        None => break,
+      };
+
+      for d in [
+        base.saturating_sub(2),
+        base.saturating_sub(1),
+        base,
+        base.saturating_add(1),
+      ] {
+        assert_eq!(
+          digits_in_usize(d),
+          alloc::format!("{}", d).len(),
+          "digits_in_usize({})",
+          d
+        );
+      }
+    }
+
+    assert_eq!(digits_in_usize(0), 1);
+    assert_eq!(digits_in_usize(usize::MAX), alloc::format!("{}", usize::MAX).len());
+  }
+
+  #[test]
+  fn digits_in_i64_matches_rendered_length() {
+    for exp in 0 .. 19u32 {
+      let base = match 10i64.checked_pow(exp) {
+        Some(b) => b,
+        None => break,
+      };
+
+      for magnitude in [
+        base.saturating_sub(2),
+        base.saturating_sub(1),
+        base,
+        base.saturating_add(1),
+      ] {
+        for d in [magnitude, -magnitude] {
+          assert_eq!(digits_in_i64(d), alloc::format!("{}", d).len(), "digits_in_i64({})", d);
+        }
+      }
+    }
+
+    assert_eq!(digits_in_i64(0), 1);
+    assert_eq!(digits_in_i64(i64::MAX), alloc::format!("{}", i64::MAX).len());
+    assert_eq!(digits_in_i64(i64::MIN), alloc::format!("{}", i64::MIN).len());
+  }
+
+  // The exact inputs that the f64 implementation got wrong. Kept as an explicit table so a
+  // regression is legible without having to reason about float rounding.
+  #[test]
+  fn digits_in_number_regression_table() {
+    let cases: [(u64, usize); 8] = [
+      (999_999_999_999_998, 15),
+      (999_999_999_999_999, 15),
+      (9_999_999_999_999_998, 16),
+      (9_999_999_999_999_999, 16),
+      (99_999_999_999_999_998, 17),
+      (99_999_999_999_999_999, 17),
+      (999_999_999_999_999_998, 18),
+      (999_999_999_999_999_999, 18),
+    ];
+
+    for (input, expected) in cases {
+      assert_eq!(digits_in_usize(input as usize), expected, "digits_in_usize({})", input);
+      assert_eq!(digits_in_i64(input as i64), expected, "digits_in_i64({})", input);
+      assert_eq!(
+        digits_in_i64(-(input as i64)),
+        expected + 1,
+        "digits_in_i64(-{})",
+        input
+      );
+    }
+  }
 
   fn read_kitten_file() -> Vec<u8> {
     include_bytes!("../tests/kitten.jpeg").to_vec()
